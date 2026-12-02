@@ -105,9 +105,11 @@ func DecodeChain(pfxData []byte, password string) (privateKey interface{}, certi
 	return
 }
 
-// DecodeChains extracts Chains from pfxData, which must be a DER-encoded PKCS#12 file. The function
-// assumes there is at least one private key with a friendlyName attribute and at least one matching certificate.
-// The function ignores certificates that do not match any private keys, or are not part of any CA certificates chain.
+// DecodeChains extracts certificate chains from DER-encoded PKCS#12 data.
+// Each private key must have a matching certificate.
+// A private key's friendlyName is optional and defaults to an empty string.
+// Malformed or duplicate friendlyName attributes on a private key return an error.
+// Certificate attributes and certificates outside the returned chains are ignored.
 func DecodeChains(pfxData []byte, password string) (chains []CertificateChain, err error) {
 	encodedPassword, err := bmpStringZeroTerminated(password)
 	if err != nil {
@@ -123,9 +125,12 @@ func DecodeChains(pfxData []byte, password string) (chains []CertificateChain, e
 	privateKeysAll := make(map[string]crypto.PrivateKey)
 	var certsAll []*x509.Certificate // do not store cert alias
 	for _, bag := range bags {
-		friendlyName, err := extractFriendlyname(bag)
-		if err != nil {
-			friendlyName = ""
+		var friendlyName string
+		if bag.Id.Equal(oidKeyBag) || bag.Id.Equal(oidPKCS8ShroundedKeyBag) {
+			friendlyName, err = extractFriendlyname(bag)
+			if err != nil {
+				return nil, err
+			}
 		}
 		switch {
 		case bag.Id.Equal(oidCertBag):
@@ -291,19 +296,33 @@ func (bag *safeBag) hasAttribute(id asn1.ObjectIdentifier) bool {
 }
 
 func extractFriendlyname(bag safeBag) (string, error) {
+	var name string
+	found := false
 	for _, attribute := range bag.Attributes {
-		if attribute.Id.Equal(oidFriendlyName) {
-			if err := unmarshal(attribute.Value.Bytes, &attribute.Value); err != nil {
-				return "", err
-			}
-			value, err := decodeBMPString(attribute.Value.Bytes)
-			if err != nil {
-				return "", err
-			}
-			return value, nil
+		if !attribute.Id.Equal(oidFriendlyName) {
+			continue
+		}
+		if found {
+			return "", errors.New("pkcs12: duplicate friendlyName attribute")
+		}
+		found = true
+		if attribute.Value.Class != asn1.ClassUniversal || attribute.Value.Tag != asn1.TagSet || !attribute.Value.IsCompound {
+			return "", errors.New("pkcs12: friendlyName values must be a SET")
+		}
+		var value asn1.RawValue
+		if err := unmarshal(attribute.Value.Bytes, &value); err != nil {
+			return "", err
+		}
+		if value.Class != asn1.ClassUniversal || value.Tag != asn1.TagBMPString || value.IsCompound {
+			return "", errors.New("pkcs12: friendlyName must be a BMPString")
+		}
+		var err error
+		name, err = decodeBMPString(value.Bytes)
+		if err != nil {
+			return "", err
 		}
 	}
-	return "", errors.New("pkcs12: friendlyName attribute not found")
+	return name, nil
 }
 
 func certificateMatchesToKey(privateKey crypto.PrivateKey, certificate *x509.Certificate) bool {
